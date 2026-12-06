@@ -28,6 +28,20 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_float(name: str, default: float, minimum: float | None = None) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        value = default
+    else:
+        try:
+            value = float(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"环境变量 {name}={raw!r} 不是数字") from exc
+    if minimum is not None and value < minimum:
+        raise ValueError(f"环境变量 {name}={value} 必须 >= {minimum}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     package_path: Path
@@ -38,6 +52,8 @@ class Settings:
     fsync_writes: bool
     manifest_enabled: bool
     enable_admin_reset: bool
+    merge_hold_ms: float = 0.0
+    merge_fault_point: str = ""
     host: str = "0.0.0.0"
     port: int = 8000
 
@@ -56,6 +72,8 @@ class Settings:
             fsync_writes=_env_bool("PACKAGE_FSYNC", False),
             manifest_enabled=_env_bool("MANIFEST_ENABLED", True),
             enable_admin_reset=_env_bool("ENABLE_ADMIN_RESET", False),
+            merge_hold_ms=_env_float("MERGE_HOLD_MS", 0.0, minimum=0.0),
+            merge_fault_point=os.getenv("MERGE_FAULT_POINT", "").strip(),
             host=os.getenv("HOST", "0.0.0.0"),
             port=_env_int("PORT", 8000, minimum=1),
         )

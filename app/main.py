@@ -27,12 +27,22 @@ from . import __version__
 from .allocator import PackageStore, TileRecord, iso_z
 from .config import Settings
 from .errors import ServiceError
-from .schemas import ClaimRequest, ClaimResponse, CommitJsonRequest, HealthResponse, TileResponse
+from .schemas import (
+    ClaimRequest,
+    ClaimResponse,
+    CommitJsonRequest,
+    HealthResponse,
+    ManifestStatusResponse,
+    MergeRequest,
+    MergeResultResponse,
+    TileResponse,
+)
 
 logger = logging.getLogger("tile-packager")
 
 TAG_CLAIM = "claims 申领与限时凭证"
 TAG_TILES = "tiles 登记与按编号读回"
+TAG_HANDOVER = "handover 增量登记与交班归并"
 TAG_OPS = "ops 运维/观测"
 TAG_META = "meta 健康与文档"
 
@@ -41,13 +51,14 @@ ROOT_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>航测切片定长离线包 · 打包 API</title>
+<title>航测切片定长离线包 · 增量登记与交班归并 API</title>
 <style>
   :root { color-scheme: light; }
   body { font-family: -apple-system, "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
          margin: 0; background: #0f172a; color: #e2e8f0; line-height: 1.6; }
   main { max-width: 960px; margin: 0 auto; padding: 48px 24px 80px; }
   h1 { font-size: 28px; margin: 0 0 8px; }
+  h2 { margin-top: 40px; }
   .sub { color: #94a3b8; margin-bottom: 32px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
   .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px;
@@ -62,41 +73,61 @@ ROOT_HTML = """<!doctype html>
   pre { background: #0b1220; border: 1px solid #334155; border-radius: 12px; padding: 16px; overflow-x: auto;
         font-size: 13px; }
   .ok { color: #4ade80; }
+  .tag { display: inline-block; font-size: 12px; color: #0b1220; background: #7dd3fc; border-radius: 999px;
+         padding: 1px 10px; margin-left: 8px; vertical-align: middle; }
 </style>
 </head>
 <body>
 <main>
-  <h1>航测切片 · 定长离线包打包 API</h1>
+  <h1>航测切片 · 定长离线包打包 API <span class="tag">增量登记 · 单点归并</span></h1>
   <div class="sub">多个切片进程凭 <code>tile_id</code> + <code>size</code> 申领互不重叠的连续空段，
-    获得文件偏移与限时写入凭证；写满完整片后自动登记，方可按编号读回。</div>
+    获得文件偏移与限时写入凭证；<b>每交一片只写本片的增量登记</b>
+    （<code>package.bin.manifest.d/delta-&lt;seq&gt;-*.json</code>，写入量不随瓦片总数增长），
+    写满完整片后即可按编号读回。交班时调用归并接口，把增量在<b>同一个已提交时点</b>并回
+    原格式清单 <code>package.bin.manifest.json</code>，与包体 <code>package.bin</code> 一起交接，
+    并清理已纳入的增量记录。</div>
   <div class="grid">
-    <a class="card" href="/docs"><h2>Swagger /docs</h2><p>交互式接口演示：申领 → 带凭证写入 → 按编号读回</p></a>
+    <a class="card" href="/docs"><h2>Swagger /docs</h2><p>交互式演示：申领 → 带凭证写入（只产生本片增量）→ 归并 → 按编号读回</p></a>
     <a class="card" href="/redoc"><h2>ReDoc /redoc</h2><p>只读的接口说明书</p></a>
     <a class="card" href="/openapi.json"><h2>OpenAPI JSON</h2><p>机器可读的接口契约</p></a>
-    <a class="card" href="/healthz"><h2>/healthz</h2><p>包大小、空闲量、最大连续空段、租约与瓦片数</p></a>
-    <a class="card" href="/api/v1/stats"><h2>/api/v1/stats</h2><p>空闲区间、全部租约状态与已登记瓦片</p></a>
+    <a class="card" href="/api/v1/manifest/status"><h2>归并状态</h2><p>清单水位 base_seq、待归并增量序号、损坏记录隔离情况</p></a>
+    <a class="card" href="/healthz"><h2>/healthz</h2><p>包大小、空闲量、最大连续空段、租约、瓦片与待归并增量数</p></a>
+    <a class="card" href="/api/v1/stats"><h2>/api/v1/stats</h2><p>空闲区间、全部租约、已登记瓦片与持久化状态全景</p></a>
   </div>
-  <h2 style="margin-top:40px">最小流程</h2>
+  <h2>最小流程（提交 → 增量登记 → 交班归并）</h2>
   <ol class="flow">
     <li><code>POST /api/v1/claims</code>，body：<code>{"tile_id":"tile-0001","size":204800,"ttl_seconds":30}</code>
       → 得到 <code>offset</code>、<code>reservation_id</code>、<code>write_token</code>、<code>expires_at</code>。</li>
     <li><code>PUT /api/v1/claims/{reservation_id}/write</code>，请求头 <code>X-Write-Token: &lt;write_token&gt;</code>，
-      body 为恰好 <code>size</code> 字节的瓦片原始数据。</li>
+      body 为恰好 <code>size</code> 字节的瓦片原始数据。成功响应含 <code>seq</code> 与 <code>meta_bytes</code>；
+      服务端仅原子写入本片的 delta 文件，<b>不重写整份清单</b>。</li>
     <li><code>GET /api/v1/tiles/tile-0001/data</code> 按编号读回；<code>GET /api/v1/tiles/tile-0001</code> 看元数据与 SHA-256。</li>
+    <li>交班时 <code>POST /api/v1/manifest/merge</code>（可带 <code>{"cleanup":true}</code>）：
+      返回 <code>snapshot_seq</code> —— 交接清单严格对应这一个已提交时点；
+      清单写成原格式 <code>package.bin.manifest.json</code>（带 <code>base_seq</code> 水位扩展），
+      已纳入的 delta 文件被删除；归并期间新提交的片若序号晚于水位，会保留为增量，不丢、可再归并。</li>
+    <li>把 <code>package.bin</code> 与 <code>package.bin.manifest.json</code> 随包交接即可；
+      对方用本服务启动会直接加载原格式清单（旧包也兼容）。中断/崩溃后重启会重放全部完整增量，
+      写了一半的登记不生效；<code>POST /api/v1/admin/reset</code> 清零清单与增量后重启，读不到任何旧片。</li>
     <li>占位到期未提交会释放并可被重领；旧凭证的迟到提交返回 <code>409 RESERVATION_EXPIRED</code>，不会写入重领区段。</li>
-    <li>总余量足够但无足够长连续段时，申领返回 <code>409 NO_CONTIGUOUS_FREE_SEGMENT</code>，
-      其中 <code>largest_free_run</code> 即最大连续空段大小。</li>
   </ol>
-  <pre>curl -sS -X POST http://127.0.0.1:8000/api/v1/claims \\
+  <pre># 1) 申领
+curl -sS -X POST http://127.0.0.1:8000/api/v1/claims \\
   -H 'Content-Type: application/json' \\
   -d '{"tile_id":"tile-0001","size":204800}'
 
+# 2) 写满完整片（只落本片增量登记）
 curl -sS -X PUT http://127.0.0.1:8000/api/v1/claims/&lt;reservation_id&gt;/write \\
-  -H 'X-Write-Token: &lt;write_token&gt;' \\
-  --data-binary @tile-0001.bin
+  -H 'X-Write-Token: &lt;write_token&gt;' --data-binary @tile-0001.bin
 
-curl -sS http://127.0.0.1:8000/api/v1/tiles/tile-0001/data -o tile-0001.read.bin</pre>
-  <p class="ok">服务版本 v""" + __version__ + """ · 本地打包，数据保存在定长包文件与同名清单中。</p>
+# 3) 交班：增量并回原格式清单并清理已纳入记录
+curl -sS -X POST http://127.0.0.1:8000/api/v1/manifest/merge \\
+  -H 'Content-Type: application/json' -d '{"cleanup":true}'
+
+# 4) 按编号读回 / 查看归并水位
+curl -sS http://127.0.0.1:8000/api/v1/tiles/tile-0001/data -o tile-0001.read.bin
+curl -sS http://127.0.0.1:8000/api/v1/manifest/status</pre>
+  <p class="ok">服务版本 v""" + __version__ + """ · 单片提交只写本片增量；归并产出同一提交时点的原格式清单，随包体交接。</p>
 </main>
 </body>
 </html>
@@ -108,6 +139,8 @@ def _tile_response(rec: TileRecord) -> TileResponse:
     return TileResponse(
         **data,
         data_url=f"/api/v1/tiles/{quote(rec.tile_id, safe='')}/data",
+        registration="delta" if rec.seq > 0 else None,
+        meta_bytes=rec.delta_bytes or None,
     )
 
 
@@ -120,6 +153,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_ttl_seconds=settings.max_ttl_seconds,
         fsync_writes=settings.fsync_writes,
         manifest_enabled=settings.manifest_enabled,
+        merge_hold_ms=settings.merge_hold_ms,
+        merge_fault_point=settings.merge_fault_point,
     )
 
     @asynccontextmanager
@@ -166,9 +201,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "核心契约：\n"
             "1. `POST /api/v1/claims` 凭瓦片编号与字节数申领连续空段，返回文件偏移与限时写入凭证；\n"
             "2. 多进程可并发占段，分配器加锁保证区段互不重叠；\n"
-            "3. `PUT /api/v1/claims/{id}/write` 凭凭证按申领长度写完整片后才登记，开放按编号读回；\n"
+            "3. `PUT /api/v1/claims/{id}/write` 凭凭证按申领长度写完整片后，**只写本片的增量登记** "
+            "（`package.bin.manifest.d/delta-<seq>-*.json`），元数据写入量不随已登记瓦片数增长；\n"
             "4. 占位到期未提交即释放，可重领；旧凭证的迟到提交返回 409 且绝不写入重领区段；\n"
-            "5. 总量够但无足够长连续段时返回 409 与 `largest_free_run`。\n\n"
+            "5. 总量够但无足够长连续段时返回 409 与 `largest_free_run`；\n"
+            "6. 交班时 `POST /api/v1/manifest/merge` 把增量在**同一个已提交时点**并回原格式清单 "
+            "`package.bin.manifest.json`（含 `base_seq` 水位），随包体交接并清理已纳入的 delta；"
+            "归并期间的新提交按序号边界保留为增量，不丢片；\n"
+            "7. 重启自动重放完整增量；写一半的登记不生效；已有原格式清单的包可直接启动；"
+            "`/api/v1/admin/reset` 清零清单与增量后重启读不到旧片。\n\n"
             "机器写入推荐原始字节端点；`/commit` JSON+base64 端点便于在本页直接调试。"
         ),
         lifespan=lifespan,
@@ -223,6 +264,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     def healthz() -> HealthResponse:
         s = store.stats()
+        persistence = s.get("persistence", {})
         return HealthResponse(
             status="ok",
             service="tile-packager",
@@ -232,6 +274,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             largest_free_run=s["largest_free_run"],
             active_reservations=s["active_reservations"],
             committed_tiles=s["committed_tiles"],
+            pending_deltas=persistence.get("delta_file_count", 0),
+            manifest_base_seq=persistence.get("manifest_base_seq"),
             server_time=s["server_time"],
         )
 
@@ -444,6 +488,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
+    @app.get(
+        "/api/v1/manifest/status",
+        response_model=ManifestStatusResponse,
+        tags=[TAG_HANDOVER],
+        summary="增量登记/归并持久化状态：清单水位、待归并序号、损坏记录",
+    )
+    def manifest_status() -> ManifestStatusResponse:
+        return ManifestStatusResponse(**store.manifest_status())
+
+    @app.post(
+        "/api/v1/manifest/merge",
+        response_model=MergeResultResponse,
+        tags=[TAG_HANDOVER],
+        summary="交班归并：把本片增量在同一个已提交时点并回原格式清单并清理已纳入记录",
+        responses={
+            200: {"model": MergeResultResponse, "description": "归并成功；清单对应 snapshot_seq 时点"},
+            409: {"description": "清单持久化已禁用（MANIFEST_ENABLED=0）"},
+            500: {"description": "清单写入失败（增量保留，可重试）MANIFEST_MERGE_FAILED"},
+        },
+    )
+    @app.post(
+        "/api/v1/handover/merge",
+        response_model=MergeResultResponse,
+        tags=[TAG_HANDOVER],
+        summary="交班归并别名 /api/v1/handover/merge（行为与 /api/v1/manifest/merge 相同）",
+    )
+    def merge_manifest(payload: MergeRequest | None = None) -> MergeResultResponse:
+        cleanup = True if payload is None else payload.cleanup
+        result = store.merge_manifest(cleanup=cleanup)
+        return MergeResultResponse(**result)
+
     # ------------------------------------------------------------- 运维
 
     @app.post(
@@ -462,7 +537,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post(
         "/api/v1/admin/reset",
         tags=[TAG_OPS],
-        summary="清空全部租约/登记并把包体归零（演示与测试用，需 ENABLE_ADMIN_RESET=1）",
+        summary="清空全部租约/登记、删除清单与增量目录并把包体归零（演示与测试用，需 ENABLE_ADMIN_RESET=1）",
         responses={403: {"description": "重置开关未启用"}},
     )
     def admin_reset() -> dict:

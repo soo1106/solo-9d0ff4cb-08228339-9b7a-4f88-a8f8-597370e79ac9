@@ -1,4 +1,0 @@
-[PASS] restart readback misc-b3ad7e0a offset=62914560 len=2048 bytes_match=True
-[PASS] restart readback misc-json-b3ad7e0a offset=62916608 len=128 bytes_match=True
-[PASS] 重启后空闲布局只排除清单中已登记区段: [{'start': 0, 'end': 62914560, 'length': 62914560}, {'start': 62916736, 'end': 67108864, 'length': 4192128}]
-RESTART_DURABILITY: PASS

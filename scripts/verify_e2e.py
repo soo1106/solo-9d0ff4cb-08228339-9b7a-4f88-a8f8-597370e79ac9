@@ -182,6 +182,9 @@ def phase_contract(api: ApiClient) -> dict[str, Any]:
         "/api/v1/tiles/{tile_id}",
         "/api/v1/tiles/{tile_id}/data",
         "/api/v1/stats",
+        "/api/v1/manifest/merge",
+        "/api/v1/manifest/status",
+        "/api/v1/handover/merge",
     }
     check("GET /openapi.json 包含全部核心路径", status == 200 and required <= paths,
           f"missing={sorted(required - paths)}")
@@ -565,6 +568,79 @@ def phase_credentials_and_misc(api: ApiClient) -> None:
           f"status={status}")
 
 
+def phase_merge_smoke(api: ApiClient, package_file: Path | None) -> None:
+    section("阶段 5：增量登记 -> 交班归并（原格式清单 + delta 清理）冒烟")
+    run_id = uuid.uuid4().hex[:8]
+    tile = f"merge-smoke-{run_id}"
+    size = 1024
+    payload = deterministic_bytes(f"merge-smoke-{run_id}", size)
+    status, claim, _, _ = api.json("POST", "/api/v1/claims",
+                                   json_body={"tile_id": tile, "size": size, "ttl_seconds": 60})
+    check("归并冒烟：申领成功", status == 201, f"status={status}")
+    if status != 201:
+        return
+    status, _h, body = api.call(
+        "PUT", f"/api/v1/claims/{claim['reservation_id']}/write",
+        raw=payload, headers={"X-Write-Token": claim["write_token"]},
+    )
+    committed = json.loads(body.decode("utf-8")) if body else {}
+    check("归并冒烟：单片提交 200 且带 seq/meta_bytes",
+          status == 200 and isinstance(committed.get("seq"), int)
+          and int(committed.get("meta_bytes", 0)) > 0,
+          f"status={status} seq={committed.get('seq')} meta={committed.get('meta_bytes')}")
+
+    status, st, _, _ = api.json("GET", "/api/v1/manifest/status")
+    check("归并前 status 显示至少 1 个待归并增量",
+          status == 200 and st.get("delta_file_count", 0) >= 1,
+          f"delta_count={st.get('delta_file_count')}")
+
+    status, merged, _, _ = api.json("POST", "/api/v1/manifest/merge",
+                                    json_body={"cleanup": True})
+    check("POST /api/v1/manifest/merge -> 200 且返回单点快照水位",
+          status == 200 and isinstance(merged.get("snapshot_seq"), int)
+          and merged.get("manifest_format") == "tile-packager-manifest",
+          f"status={status} body={str(merged)[:220]}")
+    if status != 200:
+        return
+    snap = int(merged["snapshot_seq"])
+    check("归并响应自洽：纳入数 == 删除数，剩余增量序号均晚于水位",
+          merged.get("incorporated_delta_count") == merged.get("removed_delta_files")
+          and all(s > snap for s in merged.get("remaining_delta_seqs", [])),
+          f"incorporated={merged.get('incorporated_delta_count')} "
+          f"removed={merged.get('removed_delta_files')} remaining={merged.get('remaining_delta_seqs')}")
+
+    status, _h, data = api.call("GET", f"/api/v1/tiles/{tile}/data")
+    check("归并后该片仍可按编号读回且字节一致", status == 200 and data == payload,
+          f"status={status}")
+
+    # 别名端点可用（再交一片，走 /api/v1/handover/merge 归并）。
+    tile2 = f"merge-alias-{run_id}"
+    p2 = deterministic_bytes(f"merge-alias-{run_id}", 256)
+    c2 = api.json("POST", "/api/v1/claims", json_body={"tile_id": tile2, "size": 256})[1]
+    api.call("PUT", f"/api/v1/claims/{c2['reservation_id']}/write",
+            raw=p2, headers={"X-Write-Token": c2["write_token"]})
+    status, merged2, _, _ = api.json("POST", "/api/v1/handover/merge")
+    check("别名 POST /api/v1/handover/merge 可用并推进水位",
+          status == 200 and int(merged2.get("snapshot_seq", -1)) >= snap + 1,
+          f"status={status} snapshot={merged2.get('snapshot_seq')}")
+
+    if package_file is not None and package_file.exists():
+        manifest_path = package_file.with_name(package_file.name + ".manifest.json")
+        delta_dir = package_file.with_name(package_file.name + ".manifest.d")
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            ids = {t.get("tile_id") for t in manifest.get("tiles", [])}
+            check("盘上交接清单为原格式且包含归并冒烟瓦片",
+                  manifest.get("format") == "tile-packager-manifest"
+                  and manifest.get("version") == 1 and tile in ids and tile2 in ids,
+                  f"manifest_tiles={len(manifest.get('tiles', []))} base_seq={manifest.get('base_seq')}")
+            leftover = list(delta_dir.glob("delta-*.delta.json")) if delta_dir.exists() else []
+            check("已纳入清单的 delta 记录已清理（无残留最终增量文件）",
+                  len(leftover) == 0, f"leftover={[p.name for p in leftover][:5]}")
+        except (OSError, json.JSONDecodeError) as exc:
+            check("盘上交接清单核验", False, str(exc))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="tile-packager 端到端实测")
     parser.add_argument("--base-url", default=os.getenv("BASE_URL", "http://127.0.0.1:8000"))
@@ -604,6 +680,8 @@ def main() -> int:
               "建议以 ENABLE_ADMIN_RESET=1 启动服务后运行本脚本获得在线证据")
 
     phase_credentials_and_misc(api)
+
+    phase_merge_smoke(api, package_file)
 
     METRICS["total_wall_seconds"] = round(time.time() - started, 2)
     failed = [c for c in CHECKS if not c["ok"]]

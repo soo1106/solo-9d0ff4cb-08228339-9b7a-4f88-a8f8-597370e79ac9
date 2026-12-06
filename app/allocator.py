@@ -1,6 +1,6 @@
-"""航测切片定长离线包 —— 核心区段分配器。
+"""航测切片定长离线包 —— 核心区段分配器 + 增量登记日志 + 交班归并。
 
-设计要点（与需求逐条对应）：
+设计要点（对应第二轮改造需求）：
 
 * 包体是一个定长普通文件（``package.bin``），所有瓦片都写到该文件的固定偏移；
 * 申领在 ``threading.RLock`` 保护下做“first-fit 连续空段”分配，因此多进程/多线程
@@ -8,10 +8,24 @@
 * 每个申领生成一个随机写入凭证（write token）和单调时钟截止时间（TTL）；
 * 过期租约在任何分配/提交/巡检时被清扫，区段合并回空闲链表，可被再次申领；
 * 提交（写入完整片）在同一把锁内完成“校验凭证 -> 校验未过期 -> 校验长度 ->
-  pwrite 落盘 -> 登记瓦片 -> 持久化清单”，因此迟到的旧凭证提交会被拒绝，
-  且绝不可能写入已经被重领的区段；
-* 当没有任何足够长的连续空段时，抛出带 ``largest_free_run`` 的结构化错误，
-  即使总余量仍然充足。
+  pwrite 落盘 -> 生成该片的**增量登记文件**（原子发布）-> 更新编号索引”。
+  每次提交只写本片自己的 delta 文件（约几百字节，与已登记瓦片总数无关），
+  不再重写整份清单；
+* 增量登记目录 ``package.bin.manifest.d/`` 下每个已确认片一个
+  ``delta-<seq>-<rand>.delta.json``（临时文件 + fsync + ``os.replace`` 原子发布，
+  内含记录的 SHA-256 校验）。进程重启时重放全部完整 delta；写了一半的临时文件
+  （``*.tmp.*``）从不被扫描，内容损坏/校验失败的最终文件会被隔离且不生效；
+* 交班归并 :meth:`PackageStore.merge_manifest` 在同一把锁内取一个**已提交时点**
+  水位 ``snapshot_seq``，把“原格式清单（``package.bin.manifest.json``，
+  ``tile-packager-manifest`` v1）+ 水位之前的全部增量”写成一份完整清单
+  （临时文件 + fsync + 原子替换 + 目录 fsync），随后删除已纳入的 delta。
+  归并期间到达的新提交要么在水位之前（已进清单），要么在水位之后（delta 保留、
+  不进本次清单），因此交接清单严格对应同一个已提交时点；
+* 归并在“清单原子落盘之后、清理 delta 之前”中断也安全：新清单带
+  ``base_seq`` 水位，重启后水位以内的旧 delta 幂等跳过并由启动 GC 清理，
+  水位以外的 delta 继续重放。归并失败时旧清单与全部 delta 原样保留，可重试；
+* 已有原格式清单（无 ``base_seq``/``seq`` 扩展字段的旧包）可直接启动：
+  清单载入为基线，之后的新提交从 seq=1 开始写 delta，归并后仍是同一原格式。
 
 清单（``package.bin.manifest.json``）只记录已提交瓦片，用于服务重启后按编号读回
 以及防止重启后把已写区段当成空闲。未提交租约是短命状态，重启后一律视为过期。
@@ -24,10 +38,12 @@ import hmac
 import json
 import os
 import secrets
+import shutil
+import signal
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -42,6 +58,14 @@ MANIFEST_SUFFIX = ".manifest.json"
 MANIFEST_FORMAT = "tile-packager-manifest"
 MANIFEST_VERSION = 1
 
+# 增量登记目录后缀：package.bin + ".manifest.d" -> package.bin.manifest.d/
+DELTA_DIR_SUFFIX = ".manifest.d"
+DELTA_FORMAT = "tile-packager-delta"
+DELTA_VERSION = 1
+DELTA_PREFIX = "delta-"
+DELTA_SUFFIX = ".delta.json"
+QUARANTINE_DIRNAME = "quarantine"
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -54,9 +78,33 @@ def iso_z(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def canonical_json_bytes(obj: Any) -> bytes:
+    """确定性 canonical JSON（用于增量记录校验和）。"""
+    return json.dumps(
+        obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def fsync_dir(path: Path) -> None:
+    try:
+        dir_fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        # 某些文件系统不支持目录 fsync；原子 replace 的语义本身仍成立。
+        pass
+
+
 @dataclass(frozen=True)
 class TileRecord:
-    """已登记瓦片：编号 -> 包内区段。"""
+    """已登记瓦片：编号 -> 包内区段。
+
+    ``seq`` 是该片在增量提交日志中的全局单调序号（来自原格式清单的旧瓦片为 0，
+    表示“基线清单内、无增量序号”）；会写入清单/增量记录以便核对时点边界。
+    ``delta_bytes`` 是本片增量登记文件的逻辑字节数，仅用于响应/观测，不序列化。
+    """
 
     tile_id: str
     reservation_id: str
@@ -64,6 +112,8 @@ class TileRecord:
     length: int
     sha256: str
     committed_at: datetime
+    seq: int = 0
+    delta_bytes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +124,7 @@ class TileRecord:
             "end": self.offset + self.length,
             "sha256": self.sha256,
             "committed_at": iso_z(self.committed_at),
+            "seq": self.seq,
         }
 
 
@@ -119,7 +170,7 @@ class ClaimResult:
 
 
 class PackageStore:
-    """定长包 + 区段分配器 + 瓦片登记。线程安全。"""
+    """定长包 + 区段分配器 + 增量登记日志 + 交班归并。线程安全。"""
 
     def __init__(
         self,
@@ -129,6 +180,8 @@ class PackageStore:
         max_ttl_seconds: int = 3600,
         fsync_writes: bool = False,
         manifest_enabled: bool = True,
+        merge_hold_ms: float = 0.0,
+        merge_fault_point: str = "",
     ) -> None:
         self.package_path = Path(package_path)
         self.package_size = int(package_size)
@@ -138,8 +191,15 @@ class PackageStore:
         self.max_ttl_seconds = int(max_ttl_seconds)
         self.fsync_writes = bool(fsync_writes)
         self.manifest_enabled = bool(manifest_enabled)
+        # 演示/恢复演练用：归并临界区内额外持锁等待毫秒；以及在指定崩溃点 SIGKILL。
+        self.merge_hold_ms = max(0.0, float(merge_hold_ms or 0.0))
+        self.merge_fault_point = str(merge_fault_point or "")
+
         self.manifest_path = self.package_path.with_name(
             self.package_path.name + MANIFEST_SUFFIX
+        )
+        self.delta_dir = self.package_path.with_name(
+            self.package_path.name + DELTA_DIR_SUFFIX
         )
 
         self._lock = threading.RLock()
@@ -148,6 +208,17 @@ class PackageStore:
         self._free: list[tuple[int, int]] = []
         self._reservations: dict[str, Reservation] = {}
         self._tile_index: dict[str, TileRecord] = {}
+
+        # 归并水位：清单已纳入到哪个 delta seq（旧格式清单无此字段时为 0）。
+        self._base_seq = 0
+        # 下一个待分配的 delta 序号。
+        self._next_seq = 1
+        # 当前磁盘上有效 delta：seq -> 文件名（仅顶层最终文件）。
+        self._delta_files: dict[int, str] = {}
+        self._invalid_deltas: list[dict[str, str]] = []
+        self._manifest_tile_count = 0
+        self._last_merge: dict[str, Any] | None = None
+        self._last_delta_bytes = 0
 
         self._open_package()
 
@@ -159,13 +230,24 @@ class PackageStore:
         self._fd = fd
         st = os.fstat(fd)
 
+        # 上一进程在清单原子替换前崩溃可能留下清单临时文件；它们从不被加载。
+        for tmp in self.package_path.parent.glob(self.manifest_path.name + ".tmp.*"):
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
         if self.manifest_enabled and self.manifest_path.exists():
             self._load_manifest_locked()
             if st.st_size < self.package_size:
                 # 包文件被截断过：按定长配置重新延展（稀疏）。
                 os.ftruncate(fd, self.package_size)
+            # 清单是基线；再重放清单之后产生的增量。
+            self._recover_deltas_locked()
+            # 崩溃在“清单已替换、delta 未清理”窗口时，启动即补做清理。
+            self._cleanup_deltas_up_to_locked(self._base_seq)
         else:
-            # 没有清单（或禁用清单）：把包体初始化为配置的定长。
+            # 没有原格式清单（或禁用清单）：把包体初始化为配置的定长。
             os.ftruncate(fd, self.package_size)
             try:
                 os.posix_fallocate(fd, 0, self.package_size)
@@ -173,6 +255,27 @@ class PackageStore:
                 # 某些文件系统不支持 fallocate；ftruncate 已生成稀疏定长文件。
                 pass
             self._free = [(0, self.package_size)]
+            if self.manifest_enabled:
+                # 首次启动（清单尚不存在）但 delta 目录可能已有记录
+                # （例如崩溃发生在首次归并写清单之前）。
+                self._recover_deltas_locked()
+                self._cleanup_deltas_up_to_locked(self._base_seq)
+
+        if self.manifest_enabled:
+            self._rebuild_layout_locked()
+
+    def _record_from_dict(self, item: dict[str, Any]) -> TileRecord:
+        return TileRecord(
+            tile_id=str(item["tile_id"]),
+            reservation_id=str(item.get("reservation_id", "manifest")),
+            offset=int(item["offset"]),
+            length=int(item["length"]),
+            sha256=str(item.get("sha256", "")),
+            committed_at=datetime.fromisoformat(
+                str(item["committed_at"]).replace("Z", "+00:00")
+            ),
+            seq=int(item.get("seq", 0) or 0),
+        )
 
     def _load_manifest_locked(self) -> None:
         try:
@@ -189,71 +292,73 @@ class PackageStore:
                 f"{self.package_size} 不一致；请使用新的数据目录或显式匹配 PACKAGE_SIZE"
             )
 
-        occupied: list[tuple[int, int, TileRecord]] = []
+        self._base_seq = int(manifest.get("base_seq", 0) or 0)
         seen_tiles: set[str] = set()
         for item in manifest.get("tiles", []):
             tile_id = str(item["tile_id"])
             if tile_id in seen_tiles:
                 raise RuntimeError(f"清单中瓦片编号重复: {tile_id}")
             seen_tiles.add(tile_id)
-            offset = int(item["offset"])
-            length = int(item["length"])
-            if offset < 0 or length <= 0 or offset + length > self.package_size:
-                raise RuntimeError(f"清单中瓦片 {tile_id} 区段越界: offset={offset} length={length}")
-            rec = TileRecord(
-                tile_id=tile_id,
-                reservation_id=str(item.get("reservation_id", "manifest")),
-                offset=offset,
-                length=length,
-                sha256=str(item.get("sha256", "")),
-                committed_at=datetime.fromisoformat(
-                    str(item["committed_at"]).replace("Z", "+00:00")
-                ),
-            )
-            occupied.append((offset, offset + length, rec))
+            rec = self._record_from_dict(item)
+            if rec.offset < 0 or rec.length <= 0 or rec.offset + rec.length > self.package_size:
+                raise RuntimeError(
+                    f"清单中瓦片 {tile_id} 区段越界: offset={rec.offset} length={rec.length}"
+                )
+            self._tile_index[rec.tile_id] = rec
+        self._manifest_tile_count = len(self._tile_index)
 
-        occupied.sort(key=lambda x: x[0])
+    def _rebuild_layout_locked(self) -> None:
+        """从编号索引重建互不重叠的空闲区间（清单 + delta 合并后的统一布局）。"""
+        occupied = sorted(
+            ((rec.offset, rec.offset + rec.length, rec.tile_id) for rec in self._tile_index.values()),
+            key=lambda x: x[0],
+        )
         free_runs: list[tuple[int, int]] = []
         cursor = 0
-        for start, end, rec in occupied:
+        for start, end, tile_id in occupied:
             if start < cursor:
-                raise RuntimeError(f"清单中已登记瓦片区段重叠: {rec.tile_id}")
+                raise RuntimeError(f"已登记瓦片区段重叠: {tile_id}")
             if start > cursor:
                 free_runs.append((cursor, start))
             cursor = end
-            self._tile_index[rec.tile_id] = rec
+        if cursor > self.package_size:
+            raise RuntimeError(f"已登记瓦片区段越界: 末尾 {cursor} > {self.package_size}")
         if cursor < self.package_size:
             free_runs.append((cursor, self.package_size))
         self._free = free_runs
 
-    def _persist_manifest_locked(self) -> None:
-        if not self.manifest_enabled:
-            return
-        payload = {
-            "format": MANIFEST_FORMAT,
-            "version": MANIFEST_VERSION,
-            "package_size": self.package_size,
-            "updated_at": iso_z(utc_now()),
-            "tiles": [rec.to_dict() for rec in self._tile_index.values()],
+    # --------------------------------------------------------- 增量登记日志
+
+    def _delta_path(self, seq: int) -> Path:
+        name = f"{DELTA_PREFIX}{seq:012d}-{uuid.uuid4().hex[:10]}{DELTA_SUFFIX}"
+        return self.delta_dir / name
+
+    def _build_delta_envelope(self, rec: TileRecord, seq: int) -> dict[str, Any]:
+        record = rec.to_dict()
+        record["seq"] = seq
+        return {
+            "format": DELTA_FORMAT,
+            "version": DELTA_VERSION,
+            "seq": seq,
+            "delta_id": "dl_" + uuid.uuid4().hex,
+            "created_at": iso_z(utc_now()),
+            "record": record,
+            "record_sha256": hashlib.sha256(canonical_json_bytes(record)).hexdigest(),
         }
-        tmp_path = self.manifest_path.with_name(
-            f"{self.manifest_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+
+    def _atomic_write_bytes_locked(self, target: Path, data: bytes) -> None:
+        """同目录临时文件 -> fsync -> os.replace -> 目录 fsync 的原子发布。"""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_name(
+            f"{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
         )
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-                f.write("\n")
+            with open(tmp_path, "wb") as f:
+                f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, self.manifest_path)
-            try:
-                dir_fd = os.open(self.manifest_path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError:
-                pass
+            os.replace(tmp_path, target)
+            fsync_dir(target.parent)
         finally:
             try:
                 if tmp_path.exists():
@@ -261,11 +366,243 @@ class PackageStore:
             except OSError:
                 pass
 
-    def close(self) -> None:
+    def _append_delta_locked(self, rec: TileRecord) -> TileRecord:
+        """把本片登记写成一个独立增量文件；返回带 delta_bytes 的记录。"""
+        if not self.manifest_enabled:
+            return rec
+        seq = self._next_seq
+        envelope = self._build_delta_envelope(rec, seq)
+        data = (json.dumps(envelope, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        path = self._delta_path(seq)
+        self._atomic_write_bytes_locked(path, data)
+        meta_bytes = len(data)
+        record = replace(rec, seq=seq, delta_bytes=meta_bytes)
+        self._next_seq = seq + 1
+        self._delta_files[seq] = path.name
+        self._last_delta_bytes = meta_bytes
+        return record
+
+    def _quarantine_delta_locked(self, path: Path, reason: str) -> None:
+        qdir = self.delta_dir / QUARANTINE_DIRNAME
+        try:
+            qdir.mkdir(parents=True, exist_ok=True)
+            target = qdir / f"{path.name}.invalid-{int(time.time() * 1000)}"
+            os.replace(path, target)
+            quarantined = str(target)
+        except OSError as exc:
+            quarantined = f"隔离失败: {exc}"
+        self._invalid_deltas.append(
+            {"file": path.name, "reason": reason, "quarantined_to": quarantined}
+        )
+
+    def _recover_deltas_locked(self) -> None:
+        """重放 delta 目录：只认真正完整、校验通过的最终登记文件。"""
+        if not self.delta_dir.exists():
+            self._next_seq = max(self._base_seq + 1, 1)
+            return
+
+        # 崩溃在“写临时文件”中途留下的 *.tmp.* 永远不是有效登记，直接清理。
+        for tmp in self.delta_dir.glob("*.tmp.*"):
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+        paths = sorted(
+            self.delta_dir.glob(f"{DELTA_PREFIX}*{DELTA_SUFFIX}"),
+            key=lambda p: p.name,
+        )
+        for path in paths:
+            try:
+                envelope = json.loads(path.read_text(encoding="utf-8"))
+                if envelope.get("format") != DELTA_FORMAT:
+                    raise ValueError(f"增量格式标识错误: {envelope.get('format')!r}")
+                if envelope.get("version") != DELTA_VERSION:
+                    raise ValueError(f"不支持的增量版本: {envelope.get('version')!r}")
+                seq = int(envelope["seq"])
+                rec_dict = envelope["record"]
+                expected_digest = str(envelope.get("record_sha256", ""))
+                actual_digest = hashlib.sha256(canonical_json_bytes(rec_dict)).hexdigest()
+                if not hmac.compare_digest(expected_digest, actual_digest):
+                    raise ValueError("记录校验和不匹配（登记可能写了一半或已损坏）")
+                rec = self._record_from_dict(rec_dict)
+                if rec.seq != seq:
+                    raise ValueError(f"序号不一致: envelope={seq} record={rec.seq}")
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                # 没写完整/损坏的登记绝不生效：隔离后继续恢复其余已确认片。
+                self._quarantine_delta_locked(path, f"{type(exc).__name__}: {exc}")
+                continue
+
+            existing = self._tile_index.get(rec.tile_id)
+            if existing is not None:
+                # 该编号已在基线清单中：典型的“清单已替换、delta 未清理”中断窗口。
+                if existing.sha256 != rec.sha256 or existing.offset != rec.offset:
+                    self._quarantine_delta_locked(
+                        path,
+                        f"增量与基线清单中同编号 {rec.tile_id} 的区段/校验不一致",
+                    )
+                    continue
+                self._delta_files[seq] = path.name
+                continue
+
+            self._tile_index[rec.tile_id] = rec
+            self._delta_files[seq] = path.name
+
+        max_seq = max(self._delta_files.keys(), default=0)
+        self._next_seq = max(self._base_seq, max_seq) + 1
+
+    def _cleanup_deltas_up_to_locked(self, watermark_seq: int) -> int:
+        """删除序号 <= 水位的已纳入 delta 文件，返回删除个数。"""
+        removed = 0
+        for seq in sorted(self._delta_files):
+            if seq > watermark_seq:
+                continue
+            name = self._delta_files.pop(seq)
+            try:
+                (self.delta_dir / name).unlink()
+                removed += 1
+            except OSError:
+                # 删除失败不影响清单正确性；下次启动/归并会再次尝试 GC。
+                self._delta_files[seq] = name
+        if removed:
+            fsync_dir(self.delta_dir)
+        return removed
+
+    # ------------------------------------------------------------- 交班归并
+
+    def _fault_point(self, point: str) -> None:
+        """恢复演练钩子：在指定归并崩溃点以 SIGKILL 硬中断本进程。
+
+        仅当环境/配置显式设置 ``MERGE_FAULT_POINT`` 时触发，常规运行始终为空。
+        """
+        if self.merge_fault_point and self.merge_fault_point == point:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    def _build_manifest_payload_locked(self, base_seq: int) -> dict[str, Any]:
+        return {
+            "format": MANIFEST_FORMAT,
+            "version": MANIFEST_VERSION,
+            "package_size": self.package_size,
+            "updated_at": iso_z(utc_now()),
+            # 水位：本清单已包含所有 seq <= base_seq 的增量。
+            # 原格式读取方会忽略该扩展字段；tiles 内每项额外的 seq 同理。
+            "base_seq": base_seq,
+            "tiles": [rec.to_dict() for rec in self._tile_index.values()],
+        }
+
+    def merge_manifest(self, cleanup: bool = True) -> dict[str, Any]:
+        """把当前全部增量在**同一个已提交时点**并回原格式清单。
+
+        整个快照选取 + 清单写入 + 增量清理都在同一把锁内，与提交/申领互斥：
+        归并期间到达的提交要么在快照水位之前（其记录已在索引中、进入清单），
+        要么在水位之后（新 delta 保留，不进入本次清单）。
+        """
+        if not self.manifest_enabled:
+            raise ServiceError(
+                409,
+                "MANIFEST_PERSIST_DISABLED",
+                "清单持久化已禁用（MANIFEST_ENABLED=0），没有增量登记可归并",
+            )
+
         with self._lock:
-            if self._fd is not None:
-                os.close(self._fd)
-                self._fd = None
+            self._sweep_locked()
+            started = time.monotonic()
+            # 快照时点：当前已分配的最大序号。锁保证此后的提交序号都更大。
+            snapshot_seq = self._next_seq - 1
+            if self.merge_hold_ms > 0:
+                # 演示/压测窗口：持锁等待，放大“归并进行中”的重叠区间。
+                time.sleep(self.merge_hold_ms / 1000.0)
+
+            payload = self._build_manifest_payload_locked(base_seq=snapshot_seq)
+            data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            tmp_path = self.manifest_path.with_name(
+                f"{self.manifest_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            )
+            try:
+                try:
+                    with open(tmp_path, "wb") as f:
+                        f.write(data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    self._fault_point("before_manifest_replace")
+                    os.replace(tmp_path, self.manifest_path)
+                    fsync_dir(self.manifest_path.parent)
+                    self._fault_point("after_manifest_replace_before_cleanup")
+                except OSError as exc:
+                    raise ServiceError(
+                        500,
+                        "MANIFEST_MERGE_FAILED",
+                        f"归并清单写入失败，增量登记保持不变，可重试归并: {exc}",
+                        extra={
+                            "manifest_path": str(self.manifest_path),
+                            "snapshot_seq": snapshot_seq,
+                            "error_type": type(exc).__name__,
+                        },
+                    ) from exc
+            finally:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+
+            # 清单已 durable：推进水位，再清理已纳入的 delta。
+            self._base_seq = snapshot_seq
+            self._manifest_tile_count = len(self._tile_index)
+            incorporated = sum(1 for seq in self._delta_files if seq <= snapshot_seq)
+            removed = self._cleanup_deltas_up_to_locked(snapshot_seq) if cleanup else 0
+            remaining_seqs = sorted(self._delta_files)
+
+            result = {
+                "manifest_path": str(self.manifest_path),
+                "manifest_format": MANIFEST_FORMAT,
+                "manifest_version": MANIFEST_VERSION,
+                "manifest_bytes": len(data),
+                "snapshot_seq": snapshot_seq,
+                "base_seq": snapshot_seq,
+                "manifest_tiles": self._manifest_tile_count,
+                "incorporated_delta_count": incorporated,
+                "removed_delta_files": removed,
+                "cleanup": bool(cleanup),
+                "remaining_delta_count": len(remaining_seqs),
+                "remaining_delta_seqs": remaining_seqs,
+                "merged_at": iso_z(utc_now()),
+                "duration_seconds": round(time.monotonic() - started, 4),
+            }
+            self._last_merge = result
+            return result
+
+    def manifest_status(self) -> dict[str, Any]:
+        """对外的归并/增量持久化状态（加锁一致快照）。"""
+        with self._lock:
+            return self.manifest_status_locked()
+
+    def manifest_status_locked(self) -> dict[str, Any]:
+        manifest_bytes = None
+        manifest_exists = self.manifest_path.exists()
+        if manifest_exists:
+            try:
+                manifest_bytes = self.manifest_path.stat().st_size
+            except OSError:
+                manifest_bytes = None
+        return {
+            "persistence_enabled": self.manifest_enabled,
+            "persistence_mode": "delta-log+merged-manifest"
+            if self.manifest_enabled
+            else "memory-only",
+            "manifest_path": str(self.manifest_path),
+            "manifest_exists": manifest_exists,
+            "manifest_bytes": manifest_bytes,
+            "manifest_base_seq": self._base_seq,
+            "manifest_tile_count": self._manifest_tile_count,
+            "delta_dir": str(self.delta_dir),
+            "delta_file_count": len(self._delta_files),
+            "delta_seqs": sorted(self._delta_files.keys()),
+            "next_seq": self._next_seq,
+            "last_delta_bytes": self._last_delta_bytes,
+            "invalid_delta_records": list(self._invalid_deltas),
+            "last_merge": self._last_merge,
+        }
 
     # ------------------------------------------------------------- 空闲区间
 
@@ -451,10 +788,11 @@ class PackageStore:
         write_token: str | None,
         data: bytes | bytearray,
     ) -> TileRecord:
-        """校验凭证并把完整瓦片写到申领偏移，成功后登记。
+        """校验凭证并把完整瓦片写到申领偏移，成功后写本片增量登记。
 
-        整个“校验+写入+登记”在同一把锁内完成，保证与过期清扫/重领互斥：
-        一旦本方法发现租约已过期，绝不会执行任何写操作。
+        整个“校验+写入+增量登记”在同一把锁内完成，保证与过期清扫/重领/归并互斥：
+        一旦本方法发现租约已过期，绝不会执行任何写操作。增量文件原子发布成功后
+        才更新内存索引并返回——因此调用方收到 200 时该片登记已持久化。
         """
         if not isinstance(data, (bytes, bytearray)):
             raise ServiceError(400, "INVALID_BODY", "写入内容必须是字节")
@@ -555,10 +893,12 @@ class PackageStore:
                 sha256=digest,
                 committed_at=utc_now(),
             )
+            # 只持久化本片的增量登记（O(本片记录) 字节，与已登记总数无关）。
+            record = self._append_delta_locked(record)
+
             res.state = COMMITTED
             res.committed = record
             self._tile_index[record.tile_id] = record
-            self._persist_manifest_locked()
             return record
 
     def _pwrite_all_locked(self, fd: int, payload: bytes, offset: int) -> None:
@@ -637,11 +977,16 @@ class PackageStore:
                 "committed_tiles": len(self._tile_index),
                 "reservations": reservations,
                 "tiles": tiles,
+                "persistence": self.manifest_status_locked(),
                 "server_time": iso_z(utc_now()),
             }
 
     def reset(self) -> dict[str, Any]:
-        """演示/测试用：清空全部租约与登记，并把包体归零为定长。"""
+        """演示/测试用：清空全部租约与登记（含增量目录与清单），并把包体归零。
+
+        清零后即使重启进程，也不会再读到任何旧片：清单与 delta 目录都已删除，
+        启动时按空包重建布局。
+        """
         with self._lock:
             self._reservations.clear()
             self._tile_index.clear()
@@ -653,9 +998,33 @@ class PackageStore:
                 os.posix_fallocate(self._fd, 0, self.package_size)
             except OSError:
                 pass
-            if self.manifest_enabled and self.manifest_path.exists():
-                try:
-                    self.manifest_path.unlink()
-                except OSError:
-                    pass
+            if self.manifest_enabled:
+                if self.manifest_path.exists():
+                    try:
+                        self.manifest_path.unlink()
+                    except OSError:
+                        pass
+                # 清理清单原子替换留下的临时文件。
+                for tmp in self.manifest_path.parent.glob(
+                    self.manifest_path.name + ".tmp.*"
+                ):
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                # 整个增量目录（含 quarantine 与临时文件）一并清除。
+                shutil.rmtree(self.delta_dir, ignore_errors=True)
+                self._base_seq = 0
+                self._next_seq = 1
+                self._delta_files.clear()
+                self._invalid_deltas.clear()
+                self._manifest_tile_count = 0
+                self._last_merge = None
+                self._last_delta_bytes = 0
             return self.stats()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None

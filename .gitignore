@@ -11,12 +11,15 @@ venv/
 .pydeps/
 .localrun/
 
-# 运行期产物：定长离线包与清单（保留 data/.gitkeep）
+# 运行期产物：定长离线包、原格式清单与增量登记目录（保留 data/.gitkeep）
 data/package.bin
 data/package.bin.manifest.json
+data/package.bin.manifest.d/
+data/package.bin.manifest.*.tmp.*
 data/*.tmp.*
 *.log
 e2e-result.json
+incr-*.json
 
 # 编辑器/系统
 .DS_Store

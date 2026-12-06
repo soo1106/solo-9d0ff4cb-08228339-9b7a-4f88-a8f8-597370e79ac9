@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: tile-packager-api:1.0.0
+    image: tile-packager-api:1.1.0
     container_name: tile-packager-api
     restart: unless-stopped
     ports:
@@ -19,10 +19,17 @@ services:
       CLAIM_MAX_TTL_SECONDS: "3600"
       # 后台过期巡检间隔
       REAP_INTERVAL_SECONDS: "1"
-      # 每次提交是否 fsync 包文件（演示保持 0，追求掉电安全可设 1）
+      # 每次提交是否 fsync 包文件（演示保持 0，追求掉电安全可设 1；
+      # 增量登记与归并清单始终 fsync + 原子替换）
       PACKAGE_FSYNC: "0"
-      # 已登记瓦片清单（重启后按编号读回、避免覆盖已写区段）
+      # 已登记瓦片持久化：提交只写本片增量（/data/package.bin.manifest.d/），
+      # 交班 POST /api/v1/manifest/merge 并回原格式清单 package.bin.manifest.json
       MANIFEST_ENABLED: "1"
+      # 归并临界区额外持锁毫秒数：常规运行保持 0；恢复/并发演练可临时调大以放大窗口
+      MERGE_HOLD_MS: "0"
+      # 崩溃演练钩子（before_manifest_replace / after_manifest_replace_before_cleanup）；
+      # 常规启动必须留空，设置后归并到达该点会 SIGKILL 进程，仅供 scripts/verify_recovery.sh
+      MERGE_FAULT_POINT: ""
       # 开放 /api/v1/admin/reset 供演示与自动验证清零（本地服务；生产可置 0）
       ENABLE_ADMIN_RESET: "1"
     volumes:

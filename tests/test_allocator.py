@@ -192,29 +192,44 @@ def test_same_tile_active_claim_is_idempotent(store: PackageStore) -> None:
 
 def test_manifest_restart_restores_registry_and_allocation(tmp_path) -> None:
     path = tmp_path / "pkg.bin"
+    manifest_path = tmp_path / "pkg.bin.manifest.json"
+    delta_dir = tmp_path / "pkg.bin.manifest.d"
     s1 = PackageStore(path, package_size=4096, manifest_enabled=True)
     r = s1.claim("persist-1", 1024).reservation
     data = b"P" * 1024
-    s1.commit(r.reservation_id, r.write_token, data)
+    rec1 = s1.commit(r.reservation_id, r.write_token, data)
     r2 = s1.claim("persist-2", 512).reservation
-    s1.commit(r2.reservation_id, r2.write_token, b"R" * 512)
+    rec2 = s1.commit(r2.reservation_id, r2.write_token, b"R" * 512)
+    assert rec1.seq == 1 and rec2.seq == 2
     s1.close()
-    assert (tmp_path / "pkg.bin.manifest.json").exists()
 
-    # 模拟进程重启：新 Store 打开同一包与清单。
+    # 新语义：每次提交只落本片增量文件，提交后尚不存在整份清单。
+    assert not manifest_path.exists()
+    delta_files = sorted(delta_dir.glob("delta-*.delta.json"))
+    assert len(delta_files) == 2
+
+    # 模拟进程重启：新 Store 重放增量目录恢复包与编号索引。
     s2 = PackageStore(path, package_size=4096, manifest_enabled=True)
     try:
         rec, got = s2.read_tile_bytes("persist-1")
-        assert got == data and rec.offset == 0 and rec.length == 1024
+        assert got == data and rec.offset == 0 and rec.length == 1024 and rec.seq == 1
         _, got2 = s2.read_tile_bytes("persist-2")
         assert got2 == b"R" * 512
         stats = s2.stats()
         # 两段已登记区段不可再分配；剩余空闲为 [1536,4096)。
         assert stats["free_runs"] == [{"start": 1536, "end": 4096, "length": 2560}]
+        assert stats["persistence"]["delta_file_count"] == 2
+        assert stats["persistence"]["next_seq"] == 3
         # 重启后旧租约不存在，旧凭证提交 -> 404。
         with pytest.raises(ServiceError) as ei:
             s2.commit(r.reservation_id, r.write_token, data)
         assert ei.value.code == "RESERVATION_NOT_FOUND"
+
+        # 重启后继续提交，序号单调递增到 3，并只新增一个 delta 文件。
+        r3 = s2.claim("persist-3", 256).reservation
+        rec3 = s2.commit(r3.reservation_id, r3.write_token, b"S" * 256)
+        assert rec3.seq == 3
+        assert len(list(delta_dir.glob("delta-*.delta.json"))) == 3
     finally:
         s2.close()
 

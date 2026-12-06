@@ -50,3 +50,10 @@ done
   --base-url "http://127.0.0.1:${PORT}" \
   --package-file "$PACKAGE_PATH" \
   --out "$ROOT/.localrun/e2e-result.json"
+
+# 第二轮：增量登记写入量 + 归并单点快照 + 并发提交边界实测（纯标准库）。
+echo "[local-demo] 运行增量登记/归并实测套件 verify_incremental.py suite"
+"$PY" "$ROOT/scripts/verify_incremental.py" suite \
+  --base-url "http://127.0.0.1:${PORT}" \
+  --data-dir "$RUN_DIR" \
+  --out "$ROOT/.localrun/incr-suite.json"
