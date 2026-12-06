@@ -1,0 +1,17 @@
+.git
+.gitignore
+.home
+.localrun
+.pydeps
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/.pytest_cache/
+data/package.bin
+data/package.bin.manifest.json
+data/*.tmp.*
+*.log
+e2e-result.json
+.venv/
+venv/

@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# 本机引导的 pip 用户环境与本地实测目录
+.home/
+.pydeps/
+.localrun/
+
+# 运行期产物：定长离线包与清单（保留 data/.gitkeep）
+data/package.bin
+data/package.bin.manifest.json
+data/*.tmp.*
+*.log
+e2e-result.json
+
+# 编辑器/系统
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,35 @@
+services:
+  packapi:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tile-packager-api:1.0.0
+    container_name: tile-packager-api
+    restart: unless-stopped
+    ports:
+      # 本地打包 API：宿主机 http://127.0.0.1:8000/docs
+      - "8000:8000"
+    environment:
+      # 定长离线包路径（容器内），绑定挂载到宿主 ./data
+      PACKAGE_PATH: /data/package.bin
+      # 定长包大小：64 MiB（可按切片规模调整，改大小需使用新的空 data 目录）
+      PACKAGE_SIZE: "67108864"
+      # 申领缺省 TTL 与上限（秒）；单次申领可传 ttl_seconds
+      CLAIM_DEFAULT_TTL_SECONDS: "30"
+      CLAIM_MAX_TTL_SECONDS: "3600"
+      # 后台过期巡检间隔
+      REAP_INTERVAL_SECONDS: "1"
+      # 每次提交是否 fsync 包文件（演示保持 0，追求掉电安全可设 1）
+      PACKAGE_FSYNC: "0"
+      # 已登记瓦片清单（重启后按编号读回、避免覆盖已写区段）
+      MANIFEST_ENABLED: "1"
+      # 开放 /api/v1/admin/reset 供演示与自动验证清零（本地服务；生产可置 0）
+      ENABLE_ADMIN_RESET: "1"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2); assert r.status==200; json.load(r)"]
+      interval: 5s
+      timeout: 3s
+      start_period: 6s
+      retries: 12

@@ -1,0 +1,2 @@
+# 该目录由 docker-compose 绑定挂载为容器内 /data，
+# 首次启动会在此生成定长 package.bin 与 package.bin.manifest.json（均已 gitignore）。
